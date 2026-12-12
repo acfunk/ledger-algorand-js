@@ -13,16 +13,17 @@
  *  See the License for the specific language governing permissions and
  *  limitations under the License.
  ******************************************************************************* */
-import type Transport from '@ledgerhq/hw-transport'
-import BaseApp, {
-  ERROR_DESCRIPTION_OVERRIDE,
-  INSGeneric,
+import BaseApp, { failureToResponse, INSGeneric } from './base'
+import {
+  ERROR_DESCRIPTION,
+  ErrorDescriptions,
+  LedgerError,
   processErrorResponse,
   processResponse,
   ResponsePayload,
-} from '@zondax/ledger-js'
-import { ERROR_DESCRIPTION, LedgerError } from './common'
+} from './common'
 import { PUBKEYLEN } from './consts'
+import { LedgerTransport } from './transport'
 import {
   ResponseAddress,
   ResponseSign,
@@ -46,8 +47,8 @@ enum ArbitrarySignError {
   ErrorFailedHdPath = 0x698f,
 }
 
-const ARBITRARY_SIGN_ERROR_DESCRIPTIONS = {
-  ...ERROR_DESCRIPTION_OVERRIDE,
+const ARBITRARY_SIGN_ERROR_DESCRIPTIONS: ErrorDescriptions = {
+  ...ERROR_DESCRIPTION,
   [ArbitrarySignError.ErrorInvalidScope]: 'Invalid Scope',
   [ArbitrarySignError.ErrorFailedDecoding]: 'Failed decoding',
   [ArbitrarySignError.ErrorInvalidSigner]: 'Invalid Signer',
@@ -85,10 +86,12 @@ export class AlgorandApp extends BaseApp {
     },
     p2Values: { P2_MORE_CHUNKS: 0x80 as 128, P2_LAST_CHUNK: 0x00 as 0 },
     chunkSize: 250,
-    requiredPathLengths: [5],
+    acceptedPathLengths: [5],
+    // The app's own status words, described on the first pass.
+    customAppErrorDescription: ARBITRARY_SIGN_ERROR_DESCRIPTIONS,
   }
 
-  constructor(transport: Transport) {
+  constructor(transport: LedgerTransport) {
     super(transport, AlgorandApp._params)
     if (!this.transport) {
       throw new Error('Transport has not been defined')
@@ -116,8 +119,9 @@ export class AlgorandApp extends BaseApp {
       LedgerError.BadKeyHandle,
     ]
 
+    let responseBuffer: Buffer
     try {
-      const responseBuffer = await this.transport.send(
+      responseBuffer = await this.transport.send(
         this.CLA,
         ins,
         p1,
@@ -125,28 +129,12 @@ export class AlgorandApp extends BaseApp {
         chunk,
         statusList
       )
-      return processResponse(responseBuffer, this.CUSTOM_APP_ERROR_DESCRIPTION)
     } catch (e) {
-      // Extract status code from error
-      const statusCode: number =
-        (e as any).statusCode ||
-        (e as any).returnCode ||
-        LedgerError.UnknownError
-      const message = (e as any).message
-
-      // Create buffer based on whether error has a message
-      let buffer: Buffer
-      if (message?.length > 0) {
-        const messageBytes = Buffer.from(message, 'utf8')
-        buffer = Buffer.concat([messageBytes, Buffer.allocUnsafe(2)])
-        buffer.writeUInt16BE(statusCode, buffer.length - 2)
-      } else {
-        buffer = Buffer.allocUnsafe(2)
-        buffer.writeUInt16BE(statusCode, 0)
-      }
-
-      return processResponse(buffer, ARBITRARY_SIGN_ERROR_DESCRIPTIONS)
+      // The transport failed or refused the status word: described as the
+      // device's answer would be.
+      responseBuffer = failureToResponse(e, LedgerError.UnknownError)
     }
+    return processResponse(responseBuffer, this.CUSTOM_APP_ERROR_DESCRIPTION)
   }
 
   async signGetChunks(accountId: number, message: string | Buffer) {
@@ -325,7 +313,6 @@ export class AlgorandApp extends BaseApp {
     signingData: StdSignData,
     metadata: StdSignMetadata
   ): Promise<StdSignDataResponse> {
-    let dataToEncode
     let decodedData
 
     if (metadata.encoding === 'base64') {
